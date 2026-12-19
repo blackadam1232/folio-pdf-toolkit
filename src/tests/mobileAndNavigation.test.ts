@@ -139,4 +139,30 @@ describe("Mobile Workflow, Navigation State, and Layout Fidelity", () => {
     expect(afterRemoval.find((i) => i.id === "2")).toBeUndefined();
     expect(documentSessionStore.getToolState(TOOL).selectedIds).toHaveLength(0);
   });
+
+  it("renders grip handles, per-card reorder menu controls, Move to top, and Swap when 2 pages are selected", () => {
+    documentSessionStore.setItems(TOOL, [
+      createMockImage("1", "a.jpg"),
+      createMockImage("2", "b.jpg"),
+      createMockImage("3", "c.jpg"),
+    ]);
+
+    documentSessionStore.setSelectedIds(TOOL, ["2"]);
+    const oneSelectedHtml = renderToStaticMarkup(
+      createElement(ImagesToPdfWorkspace, { onBackToHome: () => {} })
+    );
+    expect(oneSelectedHtml).toContain('aria-label="Drag to move page 1"');
+    expect(oneSelectedHtml).toContain("Move to top");
+    expect(oneSelectedHtml).toContain("Move to bottom");
+    expect(oneSelectedHtml).toContain('placeholder="Move #"');
+    expect(oneSelectedHtml).toContain(">Position<");
+    expect(oneSelectedHtml).not.toContain('title="Swap the two selected pages"');
+
+    documentSessionStore.setSelectedIds(TOOL, ["1", "3"]);
+    const twoSelectedHtml = renderToStaticMarkup(
+      createElement(ImagesToPdfWorkspace, { onBackToHome: () => {} })
+    );
+    expect(twoSelectedHtml).toContain('title="Swap the two selected pages"');
+    expect(twoSelectedHtml).toContain("Swap");
+  });
 });

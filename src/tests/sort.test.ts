@@ -1,5 +1,15 @@
 import { describe, it, expect } from "vitest";
-import { sortImageItems } from "../lib/sort";
+import {
+  canMoveSelection,
+  moveSelection,
+  moveSelectionToBottom,
+  moveSelectionToIndex,
+  moveSelectionToTop,
+  ordersEqual,
+  reorderByInsertSlot,
+  sortImageItems,
+  swapById,
+} from "../lib/sort";
 import { ImageItem } from "../types";
 
 const makeItem = (id: string, name: string, modified: number): ImageItem => ({
@@ -76,5 +86,57 @@ describe("Image Sorting Engine", () => {
     const customOrder = ["4", "1", "3", "2"];
     const sorted = sortImageItems(sampleItems, "manual", customOrder);
     expect(sorted.map((it) => it.id)).toEqual(["4", "1", "3", "2"]);
+  });
+});
+
+describe("Smooth Reorder, Move to Top, and Swap Helpers", () => {
+  const ids = ["a", "b", "c", "d", "e"];
+
+  it("canMoveSelection detects edge boundaries accurately", () => {
+    expect(canMoveSelection(ids, new Set(["a", "b"]), -1)).toBe(false);
+    expect(canMoveSelection(ids, new Set(["a", "b"]), 1)).toBe(true);
+    expect(canMoveSelection(ids, new Set(["d", "e"]), 1)).toBe(false);
+    expect(canMoveSelection(ids, new Set(["a", "c"]), -1)).toBe(true);
+    expect(canMoveSelection(ids, new Set(), 1)).toBe(false);
+  });
+
+  it("moveSelection shifts selected group one step while preserving relative order", () => {
+    expect(moveSelection(ids, new Set(["b", "d"]), -1)).toEqual(["b", "a", "d", "c", "e"]);
+    expect(moveSelection(ids, new Set(["b", "d"]), 1)).toEqual(["a", "c", "b", "e", "d"]);
+  });
+
+  it("moveSelectionToTop moves selected pages to position #1 preserving order", () => {
+    expect(moveSelectionToTop(ids, new Set(["c", "e"]))).toEqual(["c", "e", "a", "b", "d"]);
+    expect(moveSelectionToTop(ids, new Set(["a"]))).toEqual(ids);
+  });
+
+  it("moveSelectionToBottom moves selected pages to the end preserving order", () => {
+    expect(moveSelectionToBottom(ids, new Set(["a", "c"]))).toEqual(["b", "d", "e", "a", "c"]);
+  });
+
+  it("moveSelectionToIndex clamps target slot and preserves relative order", () => {
+    expect(moveSelectionToIndex(ids, new Set(["d", "e"]), 1)).toEqual(["a", "d", "e", "b", "c"]);
+    expect(moveSelectionToIndex(ids, new Set(["b"]), 99)).toEqual(["a", "c", "d", "e", "b"]);
+    expect(moveSelectionToIndex(ids, new Set(["b"]), -5)).toEqual(["b", "a", "c", "d", "e"]);
+  });
+
+  it("swapById swaps two pages exactly and leaves invalid/identical swaps unchanged", () => {
+    expect(swapById(ids, "b", "e")).toEqual(["a", "e", "c", "d", "b"]);
+    expect(swapById(ids, "b", "b")).toEqual(ids);
+    expect(swapById(ids, "b", "missing")).toEqual(ids);
+  });
+
+  it("reorderByInsertSlot inserts single or multi-card drag groups accurately", () => {
+    expect(reorderByInsertSlot(ids, new Set(["d"]), 1)).toEqual(["a", "d", "b", "c", "e"]);
+    expect(reorderByInsertSlot(ids, new Set(["b", "d"]), 5)).toEqual(["a", "c", "e", "b", "d"]);
+    expect(reorderByInsertSlot(ids, new Set(["b", "d"]), 0)).toEqual(["b", "d", "a", "c", "e"]);
+    expect(ordersEqual(reorderByInsertSlot(ids, new Set(["b"]), 1), ids)).toBe(true);
+    expect(ordersEqual(reorderByInsertSlot(ids, new Set(["b"]), 2), ids)).toBe(true);
+  });
+
+  it("ordersEqual compares sequence equality element-by-element", () => {
+    expect(ordersEqual(["a", "b"], ["a", "b"])).toBe(true);
+    expect(ordersEqual(["a", "b"], ["b", "a"])).toBe(false);
+    expect(ordersEqual(["a"], ["a", "b"])).toBe(false);
   });
 });

@@ -287,3 +287,334 @@ button:disabled { cursor: not-allowed; opacity: .55; }
   .selection-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
   .selection-buttons > button { justify-content: center; padding-inline: 4px; }
 }
+
+/* ===================================================================
+   SMOOTH REORDER, MOVE TO TOP, SWAP & STICKY SELECTION BAR
+   =================================================================== */
+.selection-action-bar {
+  position: sticky;
+  top: 12px;
+  z-index: 15;
+  background: #e5f1e8;
+  border: 1px solid #bcd6c0;
+  border-radius: 12px;
+  box-shadow: 0 6px 16px rgba(15, 42, 28, 0.08);
+  color: var(--color-primary);
+}
+.selection-buttons > button:hover:not(:disabled) {
+  background: #f5faf6;
+  border-color: var(--color-primary);
+}
+.selection-buttons > button.btn-selection-accent {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #ffffff;
+}
+.selection-buttons > button.btn-selection-accent:hover:not(:disabled) {
+  background: var(--color-primary-hover);
+  border-color: var(--color-primary-hover);
+  color: #ffffff;
+}
+.selection-buttons > button.btn-danger {
+  color: var(--color-danger);
+  border-color: #e4c1bf;
+}
+.selection-buttons > button.btn-danger:hover:not(:disabled) {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger);
+}
+.selection-move-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+}
+.selection-move-form input {
+  width: 78px;
+  min-height: 44px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid #bdcec0;
+  background: #ffffff;
+  font-size: 13px;
+  color: var(--text-main);
+}
+.selection-move-form button {
+  padding: 5px 10px;
+  min-height: 44px;
+  border: 1px solid #bdcec0;
+  border-radius: 8px;
+  background: #fffefa;
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+}
+.selection-move-form button:hover:not(:disabled) {
+  background: #f5faf6;
+  border-color: var(--color-primary);
+}
+.move-notice-banner {
+  position: sticky;
+  top: 12px;
+  z-index: 14;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  border: 1px solid #bcd6c0;
+  border-radius: 10px;
+  padding: 9px 14px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(7, 102, 79, 0.14);
+}
+
+.page-card.movable {
+  cursor: grab;
+}
+.page-card.movable:hover {
+  border-color: #9bb8a5;
+  box-shadow: 0 8px 18px rgba(18, 46, 34, 0.09);
+}
+.page-card.selected.movable:hover {
+  border-color: var(--color-primary);
+}
+.page-card.menu-open {
+  z-index: 8;
+  overflow: visible;
+}
+.page-card.drop-target-card {
+  border-color: var(--color-primary);
+  background-color: #f2f9f4;
+}
+.page-card.drag-source {
+  border-style: dashed;
+  border-color: var(--color-primary);
+  background-color: var(--color-primary-soft);
+  box-shadow: none;
+  opacity: 0.45;
+}
+.page-card.just-moved {
+  animation: studio-just-moved 1.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes studio-just-moved {
+  0% {
+    box-shadow: 0 0 0 0 rgba(7, 102, 79, 0.48);
+    border-color: var(--color-primary);
+  }
+  45% {
+    box-shadow: 0 0 0 6px rgba(7, 102, 79, 0.18);
+    border-color: var(--color-primary);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(7, 102, 79, 0);
+  }
+}
+
+/* Global grabbing cursor, lightweight GPU ghost & crisp vertical drop bar */
+body.studio-dragging-active,
+body.studio-dragging-active * {
+  cursor: grabbing !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+.studio-drag-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 9999;
+  background: #ffffff;
+  border: 2px solid var(--color-primary);
+  border-radius: 16px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 18px 36px rgba(14, 34, 24, 0.24);
+  transform-origin: center center;
+  will-change: transform, opacity;
+  contain: layout style;
+}
+.studio-drag-ghost-well {
+  flex: 1;
+  min-height: 0;
+  background: #f4f6f2;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  padding: 10px;
+  overflow: hidden;
+}
+.studio-drag-ghost-well canvas {
+  max-width: 100%;
+  max-height: 100%;
+  box-shadow: 0 4px 10px rgba(24, 42, 34, 0.14);
+}
+.studio-drag-ghost-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-main);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.studio-drag-count-badge {
+  position: absolute;
+  top: -12px;
+  right: -10px;
+  background: var(--color-primary);
+  color: #ffffff;
+  border: 2px solid #ffffff;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 4px 10px rgba(7, 102, 79, 0.28);
+}
+.studio-drop-indicator {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 4px;
+  border-radius: 999px;
+  background: var(--color-primary);
+  pointer-events: none;
+  z-index: 9998;
+  will-change: transform, opacity;
+  box-shadow: 0 0 0 3px rgba(7, 102, 79, 0.22);
+  transition: opacity 90ms ease;
+}
+.studio-drop-indicator::before,
+.studio-drop-indicator::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  border: 2px solid #ffffff;
+  transform: translateX(-50%);
+}
+.studio-drop-indicator::before {
+  top: -5px;
+}
+.studio-drop-indicator::after {
+  bottom: -5px;
+}
+
+/* Centered 6-dot grip handle */
+.drag-grip {
+  position: absolute;
+  top: 9px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 2;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.88);
+  color: #6b7d74;
+  border-radius: 999px;
+  width: 34px;
+  height: 26px;
+  padding: 0;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  cursor: grab;
+  touch-action: none;
+  opacity: 0;
+  transition: opacity 0.14s ease, background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+.drag-grip-icon {
+  width: 16px;
+  height: 16px;
+}
+.page-card:hover .drag-grip,
+.page-card:focus-within .drag-grip,
+.page-card.selected .drag-grip,
+.drag-grip:focus-visible {
+  opacity: 1;
+}
+.drag-grip:hover:not(:disabled) {
+  background: var(--color-primary-soft);
+  border-color: #9bb8a5;
+  color: var(--color-primary);
+}
+.drag-grip:active:not(:disabled) {
+  cursor: grabbing;
+}
+@media (hover: none) {
+  .drag-grip {
+    opacity: 0.78;
+  }
+}
+
+/* Per-card menu inline Position + Go form */
+.page-options-list {
+  width: max(158px, min(176px, 99cqi));
+}
+.menu-move-form {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 8px;
+  border-top: 1px solid #edf2ed;
+  border-bottom: 1px solid #edf2ed;
+  margin: 2px 0;
+}
+.menu-move-form label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  flex: 1;
+  min-width: 0;
+}
+.menu-move-form input {
+  width: 54px;
+  min-width: 0;
+  padding: 4px 6px;
+  font-size: 12px;
+  border: 1px solid var(--border-input);
+  border-radius: 6px;
+  background: #ffffff;
+}
+.menu-move-form button {
+  width: auto;
+  flex-shrink: 0;
+  padding: 4px 9px;
+  min-height: 28px;
+  border-radius: 6px;
+  background: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-size: 11px;
+  font-weight: 700;
+  justify-content: center;
+}
+
+@media (max-width: 768px) {
+  .selection-action-bar {
+    position: sticky;
+    top: 8px;
+  }
+  .selection-move-form {
+    grid-column: span 2;
+    display: flex;
+  }
+  .selection-move-form input {
+    flex: 1;
+    width: auto;
+    min-height: 44px;
+  }
+  .drag-grip {
+    opacity: 0.9;
+    width: 38px;
+    height: 30px;
+    margin-top: -2px;
+  }
+}

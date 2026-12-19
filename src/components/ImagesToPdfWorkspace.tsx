@@ -1,7 +1,14 @@
 import { UploadZone } from "./UploadZone";
 import { ExportResult, ProcessingPanel, formatBytes } from "./ExportFlow";
 import { useDialogFocus } from "../lib/useDialogFocus";
-import React, { useState, useMemo, useRef, useEffect } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ConversionResult,
   CropRect,
@@ -19,7 +26,17 @@ import {
   MAX_FILES_LIMIT,
   MAX_TOTAL_BYTES_LIMIT,
 } from "../lib/pdfEngine";
-import { sortImageItems } from "../lib/sort";
+import {
+  canMoveSelection,
+  moveSelection,
+  moveSelectionToBottom,
+  moveSelectionToIndex,
+  moveSelectionToTop,
+  ordersEqual,
+  reorderByInsertSlot,
+  sortImageItems,
+  swapById,
+} from "../lib/sort";
 import { calculateGeometry } from "../lib/layout";
 import { loadSampleSet } from "../lib/sampleImages";
 import { router, useRouter } from "../lib/router";
@@ -31,6 +48,7 @@ import { ThumbnailSheet } from "./ThumbnailSheet";
 import { PreviewCanvas } from "./PreviewCanvas";
 import { ImageEditorModal } from "./ImageEditorModal";
 import {
+  ArrowUpToLineIcon,
   EditIcon,
   RotateIcon,
   TrashIcon,
@@ -40,7 +58,56 @@ import {
   PlusIcon,
   CopyIcon,
   ResetIcon,
+  SwapIcon,
 } from "./Icons";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
+
+interface CachedCardRect {
+  id: string;
+  index: number;
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  cx: number;
+  cy: number;
+  height: number;
+}
+
+interface DragSession {
+  anchorId: string;
+  activeIds: Set<string>;
+  sourceEls: HTMLElement[];
+  cardEl: HTMLElement;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  offsetX: number;
+  offsetY: number;
+  started: boolean;
+  fromGrip: boolean;
+  dirty: boolean;
+  ghostEl: HTMLElement | null;
+  ghostBadgeEl: HTMLElement | null;
+  indicatorEl: HTMLElement | null;
+  targetCardEl: HTMLElement | null;
+  cachedRects: CachedCardRect[];
+  insertSlot: number | null;
+  lastBadgeText: string;
+  rafId: number | null;
+  onResize: (() => void) | null;
+}
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
 
 interface ImagesToPdfWorkspaceProps {
   onBackToHome: () => void;
@@ -70,6 +137,9 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
   const [isLoadingSamples, setIsLoadingSamples] = useState<boolean>(false);
   const [singleZoom, setSingleZoom] = useState<number>(1);
   const [jumpPageInput, setJumpPageInput] = useState<string>("1");
+  const [batchMoveValue, setBatchMoveValue] = useState<string>("");
+  const [justMovedIds, setJustMovedIds] = useState<Set<string>>(() => new Set());
+  const [moveNotice, setMoveNotice] = useState<string>("");
   const [lastRemoval, setLastRemoval] = useState<{
     pages: ImageItem[];
     order: string[];
@@ -92,11 +162,501 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
     return () => mobile.removeEventListener("change", closeOnDesktop);
   }, []);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const itemsRef = useRef<ImageItem[]>(items);
+  const sortedItemsRef = useRef<ImageItem[]>([]);
+  const sortedIdsRef = useRef<string[]>([]);
+  const selectedIdsRef = useRef<Set<string>>(selectedIds);
+  const activeInspectIdRef = useRef<string>(activeInspectId);
+  const isProcessingRef = useRef<boolean>(isProcessing);
+  const viewModeRef = useRef<"overview" | "single">(viewMode);
+  const flipRectsRef = useRef<Map<string, DOMRect> | null>(null);
+  const suppressClickRef = useRef<boolean>(false);
+  const suppressTimerRef = useRef<number | null>(null);
+  const movedTimerRef = useRef<number | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const dragSessionRef = useRef<DragSession | null>(null);
+
+  itemsRef.current = items;
+  selectedIdsRef.current = selectedIds;
+  activeInspectIdRef.current = activeInspectId;
+  isProcessingRef.current = isProcessing;
+  viewModeRef.current = viewMode;
 
   // Sorted items based on active sort options
   const sortedItems = useMemo(() => {
     return sortImageItems(items, options.sort, options.manualOrder);
   }, [items, options.sort, options.manualOrder]);
+  sortedItemsRef.current = sortedItems;
+
+  const sortedIds = useMemo(() => sortedItems.map((it) => it.id), [sortedItems]);
+  sortedIdsRef.current = sortedIds;
+  const flipKey = sortedIds.join(",");
+
+  // Viewport-only FLIP animation: smoothly glide visible cards on drop / Move to top / Swap
+  useIsomorphicLayoutEffect(() => {
+    const prevRects = flipRectsRef.current;
+    const grid = gridRef.current;
+    if (!prevRects || !grid) return;
+    flipRectsRef.current = null;
+    if (prefersReducedMotion()) return;
+
+    const vh = window.innerHeight;
+    const animations: { el: HTMLElement; dx: number; dy: number }[] = [];
+    for (const [id, before] of prevRects.entries()) {
+      const el = document.getElementById(`page-card-${id}`);
+      if (!el) continue;
+      const after = el.getBoundingClientRect();
+      if (after.bottom < -120 || after.top > vh + 120) continue;
+      const dx = before.left - after.left;
+      const dy = before.top - after.top;
+      if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+        animations.push({ el, dx, dy });
+      }
+    }
+    if (!animations.length) return;
+
+    for (const { el, dx, dy } of animations) {
+      el.style.willChange = "transform";
+      el.style.transition = "none";
+      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+    }
+    void grid.offsetHeight;
+    for (const { el } of animations) {
+      el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+      el.style.transform = "translate3d(0, 0, 0)";
+    }
+    const timer = window.setTimeout(() => {
+      for (const { el } of animations) {
+        el.style.transition = "";
+        el.style.transform = "";
+        el.style.willChange = "";
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [flipKey]);
+
+  const captureViewportFlipRects = useCallback(() => {
+    const grid = gridRef.current;
+    if (!grid || typeof window === "undefined") return;
+    const vh = window.innerHeight;
+    const map = new Map<string, DOMRect>();
+    grid.querySelectorAll<HTMLElement>("[data-card-id]").forEach((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.bottom >= -120 && r.top <= vh + 120 && el.dataset.cardId) {
+        map.set(el.dataset.cardId, r);
+      }
+    });
+    flipRectsRef.current = map;
+  }, []);
+
+  const pulseMoved = useCallback((ids: Iterable<string>, message?: string) => {
+    const next = new Set(ids);
+    if (movedTimerRef.current !== null) window.clearTimeout(movedTimerRef.current);
+    setJustMovedIds(next);
+    movedTimerRef.current = window.setTimeout(() => setJustMovedIds(new Set()), 1400);
+
+    if (message) {
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+      setMoveNotice(message);
+      noticeTimerRef.current = window.setTimeout(() => setMoveNotice(""), 2400);
+    }
+  }, []);
+
+  const commitOrder = useCallback(
+    (
+      nextOrder: string[],
+      highlightIds?: Iterable<string>,
+      message?: string,
+      scrollTargetId?: string | "top" | "bottom"
+    ) => {
+      if (ordersEqual(sortedIdsRef.current, nextOrder)) return;
+      captureViewportFlipRects();
+      documentSessionStore.setOptions(TOOL_ID, {
+        sort: "manual",
+        manualOrder: nextOrder,
+      });
+      if (highlightIds) pulseMoved(highlightIds, message);
+      if (typeof window === "undefined" || !scrollTargetId) return;
+      const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
+      if (scrollTargetId === "top") {
+        window.setTimeout(() => {
+          window.scrollTo({ top: 0, behavior });
+        }, 40);
+      } else if (scrollTargetId === "bottom") {
+        window.setTimeout(() => {
+          window.scrollTo({
+            top: document.documentElement.scrollHeight,
+            behavior,
+          });
+        }, 40);
+      } else {
+        window.setTimeout(() => {
+          document
+            .getElementById(`page-card-${scrollTargetId}`)
+            ?.scrollIntoView({ behavior, block: "center" });
+        }, 80);
+      }
+    },
+    [TOOL_ID, captureViewportFlipRects, pulseMoved]
+  );
+
+  const buildCachedCardRects = useCallback((): CachedCardRect[] => {
+    const grid = gridRef.current;
+    if (!grid) return [];
+    const sx = window.scrollX;
+    const sy = window.scrollY;
+    const list: CachedCardRect[] = [];
+    grid.querySelectorAll<HTMLElement>("[data-card-id]").forEach((el, index) => {
+      const id = el.dataset.cardId;
+      if (!id) return;
+      const r = el.getBoundingClientRect();
+      list.push({
+        id,
+        index,
+        left: r.left + sx,
+        right: r.right + sx,
+        top: r.top + sy,
+        bottom: r.bottom + sy,
+        cx: r.left + sx + r.width / 2,
+        cy: r.top + sy + r.height / 2,
+        height: r.height,
+      });
+    });
+    return list;
+  }, []);
+
+  const createLightGhost = useCallback(
+    (
+      cardEl: HTMLElement,
+      rect: DOMRect,
+      count: number
+    ): { ghostEl: HTMLElement; badgeEl: HTMLElement } => {
+      const ghost = document.createElement("div");
+      ghost.className = "studio-drag-ghost";
+      ghost.style.width = `${Math.round(rect.width)}px`;
+      ghost.style.height = `${Math.round(rect.height)}px`;
+
+      const well = document.createElement("div");
+      well.className = "studio-drag-ghost-well";
+      const srcCanvas = cardEl.querySelector("canvas");
+      if (srcCanvas && srcCanvas.width > 0 && srcCanvas.height > 0) {
+        const dst = document.createElement("canvas");
+        dst.width = srcCanvas.width;
+        dst.height = srcCanvas.height;
+        dst.getContext("2d")?.drawImage(srcCanvas, 0, 0);
+        well.appendChild(dst);
+      }
+      ghost.appendChild(well);
+
+      const meta = document.createElement("div");
+      meta.className = "studio-drag-ghost-label";
+      const nameText = cardEl.querySelector(".card-filename")?.textContent || "";
+      const numText = cardEl.querySelector(".card-page-num")?.textContent || "";
+      meta.textContent = count > 1 ? `Moving ${count} pages` : `${numText}  ${nameText}`;
+      ghost.appendChild(meta);
+
+      const badge = document.createElement("span");
+      badge.className = "studio-drag-count-badge";
+      badge.textContent = count > 1 ? `${count} pages` : "Drag to place";
+      ghost.appendChild(badge);
+
+      document.body.appendChild(ghost);
+      return { ghostEl: ghost, badgeEl: badge };
+    },
+    []
+  );
+
+  const updateDragVisuals = useCallback((s: DragSession) => {
+    if (!s.started || !s.ghostEl || !s.indicatorEl) return;
+
+    const gx = s.lastX - s.offsetX;
+    const gy = s.lastY - s.offsetY;
+    s.ghostEl.style.transform = `translate3d(${gx}px, ${gy}px, 0) scale(1.035)`;
+
+    const rects = s.cachedRects;
+    if (!rects.length) return;
+    const docX = s.lastX + window.scrollX;
+    const docY = s.lastY + window.scrollY;
+
+    let bestRowDist = Infinity;
+    let best = rects[0];
+    for (let i = 0; i < rects.length; i++) {
+      const r = rects[i];
+      const rowDist =
+        docY < r.top ? r.top - docY : docY > r.bottom ? docY - r.bottom : 0;
+      if (rowDist < bestRowDist) {
+        bestRowDist = rowDist;
+        best = r;
+      } else if (rowDist === bestRowDist) {
+        if (Math.abs(docX - r.cx) < Math.abs(docX - best.cx)) best = r;
+      }
+    }
+
+    const before = docX < best.cx;
+    const slot = before ? best.index : best.index + 1;
+    const barDocX = before ? best.left - 9 : best.right + 7;
+    const barX = barDocX - window.scrollX;
+    const barY = best.top - window.scrollY;
+
+    s.indicatorEl.style.height = `${Math.round(best.height)}px`;
+    s.indicatorEl.style.transform = `translate3d(${Math.round(barX)}px, ${Math.round(barY)}px, 0)`;
+
+    const nextOrder = reorderByInsertSlot(sortedIdsRef.current, s.activeIds, slot);
+    const isNoOp = ordersEqual(sortedIdsRef.current, nextOrder);
+    s.indicatorEl.style.opacity = isNoOp ? "0" : "1";
+
+    const nextCardEl = isNoOp ? null : document.getElementById(`page-card-${best.id}`);
+    if (s.targetCardEl !== nextCardEl) {
+      s.targetCardEl?.classList.remove("drop-target-card");
+      nextCardEl?.classList.add("drop-target-card");
+      s.targetCardEl = nextCardEl;
+    }
+
+    if (s.insertSlot !== slot) {
+      s.insertSlot = slot;
+      let targetNum = 1;
+      if (!isNoOp) {
+        const anchorNewIdx = nextOrder.indexOf(s.anchorId);
+        targetNum =
+          anchorNewIdx >= 0
+            ? anchorNewIdx + 1
+            : Math.min(nextOrder.length, slot + 1);
+      }
+      const badgeText = isNoOp
+        ? s.activeIds.size > 1
+          ? `${s.activeIds.size} pages`
+          : "Current spot"
+        : s.activeIds.size > 1
+          ? `${s.activeIds.size} → #${targetNum}`
+          : `Move to #${targetNum}`;
+      if (s.ghostBadgeEl && s.lastBadgeText !== badgeText) {
+        s.lastBadgeText = badgeText;
+        s.ghostBadgeEl.textContent = badgeText;
+      }
+    }
+  }, []);
+
+  const cleanupDragSession = useCallback(
+    (commit: boolean) => {
+      const s = dragSessionRef.current;
+      if (!s) return;
+      dragSessionRef.current = null;
+      if (s.rafId !== null) cancelAnimationFrame(s.rafId);
+      if (s.onResize) window.removeEventListener("resize", s.onResize);
+      document.body.classList.remove("studio-dragging-active");
+
+      s.sourceEls.forEach((el) => el.classList.remove("drag-source"));
+      s.targetCardEl?.classList.remove("drop-target-card");
+      s.indicatorEl?.remove();
+
+      const wasStarted = s.started;
+      const slot = s.insertSlot;
+      const activeIds = s.activeIds;
+      const ghost = s.ghostEl;
+
+      const finalOrder =
+        commit && wasStarted && slot !== null
+          ? reorderByInsertSlot(sortedIdsRef.current, activeIds, slot)
+          : null;
+      const didChange = Boolean(
+        finalOrder && !ordersEqual(sortedIdsRef.current, finalOrder)
+      );
+
+      if (ghost) {
+        ghost.style.transition = "opacity 120ms ease, transform 120ms ease";
+        ghost.style.opacity = "0";
+        ghost.style.transform += " scale(0.95)";
+        window.setTimeout(() => ghost.remove(), 135);
+      }
+
+      if (wasStarted) {
+        if (suppressTimerRef.current !== null) {
+          window.clearTimeout(suppressTimerRef.current);
+        }
+        suppressTimerRef.current = window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 90);
+      }
+
+      if (didChange && finalOrder) {
+        const newPos = finalOrder.indexOf(s.anchorId) + 1;
+        commitOrder(
+          finalOrder,
+          activeIds,
+          activeIds.size > 1
+            ? `Moved ${activeIds.size} pages to #${newPos}.`
+            : `Moved page to #${newPos}.`
+        );
+      }
+    },
+    [commitOrder]
+  );
+
+  const handleCardPointerDown = useCallback(
+    (
+      id: string,
+      e: React.PointerEvent,
+      cardEl: HTMLElement,
+      fromGrip: boolean
+    ) => {
+      if (isProcessingRef.current || viewModeRef.current !== "overview") return;
+      cleanupDragSession(false);
+
+      const rect = cardEl.getBoundingClientRect();
+      const curSel = selectedIdsRef.current;
+      const activeIds =
+        curSel.has(id) && curSel.size > 1 ? new Set(curSel) : new Set([id]);
+
+      dragSessionRef.current = {
+        anchorId: id,
+        activeIds,
+        sourceEls: [],
+        cardEl,
+        startX: e.clientX,
+        startY: e.clientY,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        offsetX: e.clientX - rect.left,
+        offsetY: e.clientY - rect.top,
+        started: false,
+        fromGrip,
+        dirty: false,
+        ghostEl: null,
+        ghostBadgeEl: null,
+        indicatorEl: null,
+        targetCardEl: null,
+        cachedRects: [],
+        insertSlot: null,
+        lastBadgeText: "",
+        rafId: null,
+        onResize: null,
+      };
+
+      const startLoop = (session: DragSession) => {
+        const tick = () => {
+          if (dragSessionRef.current !== session || !session.started) return;
+          const zone = 110;
+          const vh = window.innerHeight;
+          let speed = 0;
+          if (session.lastY < zone) {
+            const factor = Math.min(1, (zone - session.lastY) / zone);
+            speed = -Math.max(4, Math.round(28 * factor * factor));
+          } else if (session.lastY > vh - zone) {
+            const factor = Math.min(1, (session.lastY - (vh - zone)) / zone);
+            speed = Math.max(4, Math.round(28 * factor * factor));
+          }
+          if (speed !== 0) {
+            window.scrollBy(0, speed);
+            session.dirty = true;
+          }
+          if (session.dirty) {
+            session.dirty = false;
+            updateDragVisuals(session);
+          }
+          session.rafId = requestAnimationFrame(tick);
+        };
+        session.rafId = requestAnimationFrame(tick);
+      };
+
+      const onMove = (ev: PointerEvent) => {
+        const s = dragSessionRef.current;
+        if (!s) return;
+        s.lastX = ev.clientX;
+        s.lastY = ev.clientY;
+        if (!s.started) {
+          const dist = Math.hypot(ev.clientX - s.startX, ev.clientY - s.startY);
+          const threshold = s.fromGrip ? 2 : 6;
+          if (dist < threshold) return;
+          s.started = true;
+          suppressClickRef.current = true;
+
+          const rectNow = s.cardEl.getBoundingClientRect();
+          s.cachedRects = buildCachedCardRects();
+          s.onResize = () => {
+            if (dragSessionRef.current === s) s.cachedRects = buildCachedCardRects();
+          };
+          window.addEventListener("resize", s.onResize);
+
+          const { ghostEl, badgeEl } = createLightGhost(
+            s.cardEl,
+            rectNow,
+            s.activeIds.size
+          );
+          s.ghostEl = ghostEl;
+          s.ghostBadgeEl = badgeEl;
+
+          const indicator = document.createElement("div");
+          indicator.className = "studio-drop-indicator";
+          indicator.style.opacity = "0";
+          document.body.appendChild(indicator);
+          s.indicatorEl = indicator;
+
+          s.sourceEls = [];
+          s.activeIds.forEach((aid) => {
+            const el = document.getElementById(`page-card-${aid}`);
+            if (el) {
+              el.classList.add("drag-source");
+              s.sourceEls.push(el);
+            }
+          });
+          document.body.classList.add("studio-dragging-active");
+          s.dirty = true;
+          startLoop(s);
+        }
+        ev.preventDefault();
+        s.dirty = true;
+      };
+
+      const detach = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKey);
+      };
+
+      const onUp = () => {
+        detach();
+        cleanupDragSession(true);
+      };
+      const onCancel = () => {
+        detach();
+        cleanupDragSession(false);
+      };
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape") {
+          ev.preventDefault();
+          detach();
+          cleanupDragSession(false);
+        }
+      };
+
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKey);
+    },
+    [buildCachedCardRects, cleanupDragSession, createLightGhost, updateDragVisuals]
+  );
+
+  // Clean up any active drag when leaving overview mode or starting export
+  useEffect(() => {
+    if (viewMode !== "overview" || isProcessing) {
+      cleanupDragSession(false);
+    }
+  }, [viewMode, isProcessing, cleanupDragSession]);
+
+  // Clean up listeners, ghost, and timers on unmount
+  useEffect(() => {
+    return () => {
+      cleanupDragSession(false);
+      if (suppressTimerRef.current !== null) window.clearTimeout(suppressTimerRef.current);
+      if (movedTimerRef.current !== null) window.clearTimeout(movedTimerRef.current);
+      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
+    };
+  }, [cleanupDragSession]);
+
+  const shouldSuppressInspectClick = useCallback(() => suppressClickRef.current, []);
 
   // Active inspect item for single page mode & "This page" settings
   const activeInspectItem = useMemo(() => {
@@ -270,15 +830,32 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
     }
   };
 
-  // Selection toggle
-  const toggleSelection = (id: string) => {
-    documentSessionStore.toggleSelectId(TOOL_ID, id);
-    if (!selectedIds.has(id)) documentSessionStore.setActiveInspectId(TOOL_ID, id);
-    else if (id === activeInspectId) {
-      const remaining = sortedItems.find(item => item.id !== id && selectedIds.has(item.id));
-      if (remaining) documentSessionStore.setActiveInspectId(TOOL_ID, remaining.id);
-    }
-  };
+  // Selection toggle (ref-safe for memoized ThumbnailSheet cards)
+  const toggleSelection = useCallback(
+    (id: string) => {
+      const curSelected = selectedIdsRef.current;
+      documentSessionStore.toggleSelectId(TOOL_ID, id);
+      if (!curSelected.has(id)) {
+        documentSessionStore.setActiveInspectId(TOOL_ID, id);
+      } else if (id === activeInspectIdRef.current) {
+        const remaining = sortedItemsRef.current.find(
+          (item) => item.id !== id && curSelected.has(item.id)
+        );
+        if (remaining) {
+          documentSessionStore.setActiveInspectId(TOOL_ID, remaining.id);
+        }
+      }
+    },
+    [TOOL_ID]
+  );
+
+  const handleInspectCard = useCallback(
+    (id: string) => {
+      documentSessionStore.setActiveInspectId(TOOL_ID, id);
+      documentSessionStore.setViewMode(TOOL_ID, "single");
+    },
+    [TOOL_ID]
+  );
 
   const handleSelectAll = () => {
     if (selectedIds.size === items.length) {
@@ -294,74 +871,183 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
     documentSessionStore.rotateSelected(TOOL_ID, 90);
   };
 
-  const handleDuplicate = (id?: string) => {
-    try {
-      const added = id
-        ? documentSessionStore.duplicateItem(TOOL_ID, id)
-        : documentSessionStore.duplicateSelected(TOOL_ID);
-      setErrorMessage(added.length ? "" : "These copies would exceed the document’s image count or size limit.");
-    } catch {
-      setErrorMessage("Couldn’t create a copy. Try duplicating fewer images at once.");
-    }
-  };
+  const handleRotateCard = useCallback(
+    (id: string) => {
+      documentSessionStore.rotateItem(TOOL_ID, id, 90);
+    },
+    [TOOL_ID]
+  );
 
-  const editPage = (id: string) => setEditQueue({ ids: [id], index: 0 });
+  const handleDuplicate = useCallback(
+    (id?: string) => {
+      try {
+        const added = id
+          ? documentSessionStore.duplicateItem(TOOL_ID, id)
+          : documentSessionStore.duplicateSelected(TOOL_ID);
+        setErrorMessage(
+          added.length
+            ? ""
+            : "These copies would exceed the document’s image count or size limit."
+        );
+      } catch {
+        setErrorMessage(
+          "Couldn’t create a copy. Try duplicating fewer images at once."
+        );
+      }
+    },
+    [TOOL_ID]
+  );
+
+  const editPage = useCallback(
+    (id: string) => setEditQueue({ ids: [id], index: 0 }),
+    []
+  );
   const editSelected = () => {
-    const ids = sortedItems.filter(item => selectedIds.has(item.id)).map(item => item.id);
+    const ids = sortedItems
+      .filter((item) => selectedIds.has(item.id))
+      .map((item) => item.id);
     if (ids.length) setEditQueue({ ids, index: 0 });
   };
 
-  // Move selected earlier / later
-  const canMoveSelected = (direction: -1 | 1) => sortedItems.some((item, index) => {
-    const neighbor = sortedItems[index + direction];
-    return neighbor && selectedIds.has(item.id) && !selectedIds.has(neighbor.id);
-  });
+  const canMoveEarlier = canMoveSelection(sortedIds, selectedIds, -1);
+  const canMoveLater = canMoveSelection(sortedIds, selectedIds, 1);
+  const isSelectionAtTop = useMemo(() => {
+    if (!selectedIds.size || !sortedIds.length) return true;
+    for (let i = 0; i < selectedIds.size; i++) {
+      if (!selectedIds.has(sortedIds[i])) return false;
+    }
+    return true;
+  }, [sortedIds, selectedIds]);
+
+  const handleMoveSingle = useCallback(
+    (id: string, direction: -1 | 1) => {
+      const curIds = sortedIdsRef.current;
+      const index = curIds.indexOf(id);
+      const target = index + direction;
+      if (index < 0 || target < 0 || target >= curIds.length) return;
+      const nextOrder = [...curIds];
+      [nextOrder[index], nextOrder[target]] = [nextOrder[target], nextOrder[index]];
+      commitOrder(nextOrder, [id]);
+    },
+    [commitOrder]
+  );
 
   const handleMoveSelectedEarlier = () => {
-    if (!selectedIds.size) return;
-    const currentOrder = [...sortedItems];
-    for (let i = 1; i < currentOrder.length; i++) {
-      if (selectedIds.has(currentOrder[i].id) && !selectedIds.has(currentOrder[i - 1].id)) {
-        const temp = currentOrder[i - 1];
-        currentOrder[i - 1] = currentOrder[i];
-        currentOrder[i] = temp;
-      }
-    }
-    documentSessionStore.setItems(TOOL_ID, currentOrder);
-    documentSessionStore.setOptions(TOOL_ID, {
-      sort: "manual",
-      manualOrder: currentOrder.map((it) => it.id),
-    });
+    const curIds = sortedIdsRef.current;
+    const curSel = selectedIdsRef.current;
+    if (!canMoveSelection(curIds, curSel, -1)) return;
+    commitOrder(moveSelection(curIds, curSel, -1), curSel);
   };
 
   const handleMoveSelectedLater = () => {
-    if (!selectedIds.size) return;
-    const currentOrder = [...sortedItems];
-    for (let i = currentOrder.length - 2; i >= 0; i--) {
-      if (selectedIds.has(currentOrder[i].id) && !selectedIds.has(currentOrder[i + 1].id)) {
-        const temp = currentOrder[i + 1];
-        currentOrder[i + 1] = currentOrder[i];
-        currentOrder[i] = temp;
-      }
-    }
-    documentSessionStore.setItems(TOOL_ID, currentOrder);
-    documentSessionStore.setOptions(TOOL_ID, {
-      sort: "manual",
-      manualOrder: currentOrder.map((it) => it.id),
-    });
+    const curIds = sortedIdsRef.current;
+    const curSel = selectedIdsRef.current;
+    if (!canMoveSelection(curIds, curSel, 1)) return;
+    commitOrder(moveSelection(curIds, curSel, 1), curSel);
   };
 
-  const deletePages = (page?: ImageItem) => {
-    const pages = page ? [page] : items.filter(item => selectedIds.has(item.id));
-    if (!pages.length) return;
-    setLastRemoval({
-      pages,
-      order: items.map(item => item.id),
-      selected: pages.filter(item => selectedIds.has(item.id)).map(item => item.id),
-    });
-    if (page) documentSessionStore.removeItem(TOOL_ID, page.id);
-    else documentSessionStore.removeSelected(TOOL_ID);
+  const handleMoveIdsToTop = useCallback(
+    (ids: Iterable<string>, scrollToTop = true) => {
+      const idSet = new Set(ids);
+      if (!idSet.size) return;
+      const nextOrder = moveSelectionToTop(sortedIdsRef.current, idSet);
+      const label =
+        idSet.size === 1
+          ? "Moved page to top (#1)."
+          : `Moved ${idSet.size} pages to top.`;
+      commitOrder(nextOrder, idSet, label, scrollToTop ? "top" : undefined);
+    },
+    [commitOrder]
+  );
+
+  const handleMoveIdsToBottom = useCallback(
+    (ids: Iterable<string>) => {
+      const idSet = new Set(ids);
+      if (!idSet.size) return;
+      const nextOrder = moveSelectionToBottom(sortedIdsRef.current, idSet);
+      commitOrder(
+        nextOrder,
+        idSet,
+        idSet.size === 1
+          ? "Moved page to bottom."
+          : `Moved ${idSet.size} pages to bottom.`,
+        "bottom"
+      );
+    },
+    [commitOrder]
+  );
+
+  const handleMoveIdsToPosition = useCallback(
+    (ids: Iterable<string>, positionOneBased: number) => {
+      const idSet = new Set(ids);
+      if (!idSet.size) return;
+      const curIds = sortedIdsRef.current;
+      const clampedPos = Math.max(1, Math.min(curIds.length, positionOneBased));
+      const nextOrder = moveSelectionToIndex(curIds, idSet, clampedPos - 1);
+      const firstId = Array.from(idSet)[0];
+      commitOrder(
+        nextOrder,
+        idSet,
+        idSet.size === 1
+          ? `Moved page to #${clampedPos}.`
+          : `Moved ${idSet.size} pages to #${clampedPos}.`,
+        clampedPos === 1 ? "top" : firstId
+      );
+    },
+    [commitOrder]
+  );
+
+  const handleSwapSelectedTwo = () => {
+    const curIds = sortedIdsRef.current;
+    const picked = curIds.filter((id) => selectedIdsRef.current.has(id));
+    if (picked.length !== 2) return;
+    const [a, b] = picked;
+    const posA = curIds.indexOf(a) + 1;
+    const posB = curIds.indexOf(b) + 1;
+    commitOrder(swapById(curIds, a, b), picked, `Swapped page ${posA} and page ${posB}.`);
   };
+
+  const handleCardMoveToTop = useCallback(
+    (id: string) => handleMoveIdsToTop([id], true),
+    [handleMoveIdsToTop]
+  );
+  const handleCardMoveToBottom = useCallback(
+    (id: string) => handleMoveIdsToBottom([id]),
+    [handleMoveIdsToBottom]
+  );
+  const handleCardMoveToPosition = useCallback(
+    (id: string, pos: number) => handleMoveIdsToPosition([id], pos),
+    [handleMoveIdsToPosition]
+  );
+
+  const deletePages = useCallback(
+    (page?: ImageItem) => {
+      const curItems = itemsRef.current;
+      const curSel = selectedIdsRef.current;
+      const pages = page
+        ? [page]
+        : curItems.filter((item) => curSel.has(item.id));
+      if (!pages.length) return;
+      setLastRemoval({
+        pages,
+        order: curItems.map((item) => item.id),
+        selected: pages
+          .filter((item) => curSel.has(item.id))
+          .map((item) => item.id),
+      });
+      if (page) documentSessionStore.removeItem(TOOL_ID, page.id);
+      else documentSessionStore.removeSelected(TOOL_ID);
+    },
+    [TOOL_ID]
+  );
+
+  const handleRemoveCard = useCallback(
+    (id: string) => {
+      const target = itemsRef.current.find((item) => item.id === id);
+      if (target) deletePages(target);
+    },
+    [deletePages]
+  );
 
   // Undo removal
   const handleUndo = () => {
@@ -635,23 +1321,53 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
             </div>
           )}
 
-          {/* Batch Selection Action Bar */}
+          {/* Reorder Feedback Notice */}
+          {moveNotice && !isProcessing && (
+            <div className="move-notice-banner" role="status" aria-live="polite">
+              {moveNotice}
+            </div>
+          )}
+
+          {/* Sticky Batch Selection Action Bar */}
           {selectedIds.size > 0 && viewMode === "overview" && (
             <div className="selection-action-bar" role="region" aria-label="Selected pages actions">
               <span className="selection-count" role="status" aria-atomic="true">
                 <strong>{selectedIds.size}</strong> of {sortedItems.length} selected
               </span>
               <div className="selection-buttons">
-                <button type="button" className="btn-action-inline" onClick={editSelected} title="Edit selected pages in order">
+                <button
+                  type="button"
+                  className="btn-action-inline btn-selection-accent"
+                  onClick={() => handleMoveIdsToTop(selectedIds, true)}
+                  disabled={isProcessing || isSelectionAtTop}
+                  title="Move selected page(s) to position 1"
+                >
+                  <ArrowUpToLineIcon className="btn-action-icon" />
+                  <span>Move to top</span>
+                </button>
+                {selectedIds.size === 2 && (
+                  <button
+                    type="button"
+                    className="btn-action-inline btn-selection-accent"
+                    onClick={handleSwapSelectedTwo}
+                    disabled={isProcessing}
+                    title="Swap the two selected pages"
+                  >
+                    <SwapIcon className="btn-action-icon" />
+                    <span>Swap</span>
+                  </button>
+                )}
+                <button type="button" className="btn-action-inline" onClick={editSelected} disabled={isProcessing} title="Edit selected pages in order">
                   <EditIcon className="btn-action-icon" /><span>Edit</span>
                 </button>
-                <button type="button" className="btn-action-inline" onClick={() => handleDuplicate()} title="Duplicate selected pages">
+                <button type="button" className="btn-action-inline" onClick={() => handleDuplicate()} disabled={isProcessing} title="Duplicate selected pages">
                   <CopyIcon className="btn-action-icon" /><span>Duplicate</span>
                 </button>
                 <button
                   type="button"
                   className="btn-action-inline"
                   onClick={handleRotateSelected}
+                  disabled={isProcessing}
                   title="Rotate selected 90°"
                 >
                   <RotateIcon className="btn-action-icon" />
@@ -661,7 +1377,7 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
                   type="button"
                   className="btn-action-inline"
                   onClick={handleMoveSelectedEarlier}
-                  disabled={!canMoveSelected(-1)}
+                  disabled={isProcessing || !canMoveEarlier}
                   title="Move selected earlier in document order"
                 >
                   <span>← Earlier</span>
@@ -670,15 +1386,43 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
                   type="button"
                   className="btn-action-inline"
                   onClick={handleMoveSelectedLater}
-                  disabled={!canMoveSelected(1)}
+                  disabled={isProcessing || !canMoveLater}
                   title="Move selected later in document order"
                 >
                   <span>Later →</span>
                 </button>
+                <form
+                  className="selection-move-form"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const pos = Number.parseInt(batchMoveValue, 10);
+                    if (!Number.isFinite(pos) || pos < 1) return;
+                    setBatchMoveValue("");
+                    handleMoveIdsToPosition(selectedIds, pos);
+                  }}
+                >
+                  <input
+                    type="number"
+                    min={1}
+                    max={sortedItems.length}
+                    placeholder="Move #"
+                    aria-label="Move selected pages to position"
+                    disabled={isProcessing}
+                    value={batchMoveValue}
+                    onChange={(e) => setBatchMoveValue(e.target.value)}
+                  />
+                  <button
+                    type="submit"
+                    disabled={isProcessing || !batchMoveValue}
+                  >
+                    Go
+                  </button>
+                </form>
                 <button
                   type="button"
                   className="btn-action-inline btn-danger"
                   onClick={() => deletePages()}
+                  disabled={isProcessing}
                   title="Delete selected pages"
                 >
                   <TrashIcon className="btn-action-icon" />
@@ -691,7 +1435,7 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
           {/* VIEW MODE: OVERVIEW GRID */}
           {viewMode === "overview" && (
             <div className="overview-container">
-                <div className="page-grid" role="list" aria-label="Document Pages">
+                <div ref={gridRef} className="page-grid" role="list" aria-label="Document Pages">
                   {sortedItems.map((item, idx) => (
                     <ThumbnailSheet
                       key={item.id}
@@ -699,22 +1443,21 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
                       pageIndex={idx}
                       options={options}
                       isSelected={selectedIds.has(item.id)}
+                      disabled={isProcessing}
+                      justMoved={justMovedIds.has(item.id)}
                       onToggleSelect={toggleSelection}
-                      onInspect={(id) => {
-                        documentSessionStore.setActiveInspectId(TOOL_ID, id);
-                        documentSessionStore.setViewMode(TOOL_ID, "single");
-                      }}
+                      onInspect={handleInspectCard}
                       total={sortedItems.length}
-                      onMove={direction => {
-                        const order = [...sortedItems];
-                        const target = idx + direction;
-                        [order[idx], order[target]] = [order[target], order[idx]];
-                        documentSessionStore.setOptions(TOOL_ID, { sort: "manual", manualOrder: order.map(page => page.id) });
-                      }}
-                      onRemove={() => deletePages(item)}
+                      onMove={handleMoveSingle}
+                      onMoveToTop={handleCardMoveToTop}
+                      onMoveToBottom={handleCardMoveToBottom}
+                      onMoveToPosition={handleCardMoveToPosition}
+                      onRemove={handleRemoveCard}
                       onEdit={editPage}
                       onDuplicate={handleDuplicate}
-                      onRotate={id => documentSessionStore.rotateItem(TOOL_ID, id, 90)}
+                      onRotate={handleRotateCard}
+                      onCardPointerDown={handleCardPointerDown}
+                      shouldSuppressInspectClick={shouldSuppressInspectClick}
                     />
                   ))}
                 </div>
@@ -726,7 +1469,7 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
                     {sortedItems.length} pages · {formatBytes(items.reduce((sum, item) => sum + item.size, 0))}
                   </span>
                   <span className="grid-status-hint desktop-only">
-                    Open a page’s menu to reorder or delete it.
+                    Drag any card to reorder, or select pages to move to top / swap.
                   </span>
                 </div>
               )}

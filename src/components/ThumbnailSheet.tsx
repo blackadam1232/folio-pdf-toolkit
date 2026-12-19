@@ -1,54 +1,175 @@
-import React, { useEffect, useRef } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import { ImageItem, PdfOptions } from "../types";
 import { calculateGeometry } from "../lib/layout";
-import { CopyIcon, EditIcon, RotateIcon, TrashIcon } from "./Icons";
+import { CopyIcon, EditIcon, GripIcon, RotateIcon, TrashIcon } from "./Icons";
 
 interface ThumbnailSheetProps {
   item: ImageItem;
   pageIndex: number;
   options: PdfOptions;
   isSelected: boolean;
+  disabled?: boolean;
+  justMoved?: boolean;
   onToggleSelect: (id: string) => void;
   onInspect: (id: string) => void;
   onEdit: (id: string) => void;
   total: number;
-  onMove: (direction: -1 | 1) => void;
-  onRemove: () => void;
+  onMove: (id: string, direction: -1 | 1) => void;
+  onMoveToTop: (id: string) => void;
+  onMoveToBottom: (id: string) => void;
+  onMoveToPosition: (id: string, positionOneBased: number) => void;
+  onRemove: (id: string) => void;
   onDuplicate: (id: string) => void;
   onRotate: (id: string) => void;
+  onCardPointerDown: (
+    id: string,
+    e: React.PointerEvent,
+    cardEl: HTMLElement,
+    fromGrip: boolean
+  ) => void;
+  shouldSuppressInspectClick: () => boolean;
 }
 
-export const ThumbnailSheet: React.FC<ThumbnailSheetProps> = ({
+function resolveEffectiveMargins(
+  opts: PdfOptions
+): [number, number, number, number] {
+  return opts.customMargins;
+}
+
+function hasCustomOverrides(item: ImageItem): boolean {
+  return Boolean(item.customOptions && Object.keys(item.customOptions).length > 0);
+}
+
+function areMarginsEqual(
+  a: [number, number, number, number],
+  b: [number, number, number, number]
+): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
+function arePropsEqual(prev: ThumbnailSheetProps, next: ThumbnailSheetProps): boolean {
+  if (
+    prev.pageIndex !== next.pageIndex ||
+    prev.total !== next.total ||
+    prev.isSelected !== next.isSelected ||
+    Boolean(prev.disabled) !== Boolean(next.disabled) ||
+    Boolean(prev.justMoved) !== Boolean(next.justMoved) ||
+    prev.item.id !== next.item.id ||
+    prev.item.name !== next.item.name ||
+    prev.item.objectUrl !== next.item.objectUrl ||
+    prev.item.width !== next.item.width ||
+    prev.item.height !== next.item.height ||
+    prev.item.rotation !== next.item.rotation ||
+    Boolean(prev.item.flipH) !== Boolean(next.item.flipH) ||
+    Boolean(prev.item.flipV) !== Boolean(next.item.flipV) ||
+    prev.item.crop?.x !== next.item.crop?.x ||
+    prev.item.crop?.y !== next.item.crop?.y ||
+    prev.item.crop?.width !== next.item.crop?.width ||
+    prev.item.crop?.height !== next.item.crop?.height ||
+    hasCustomOverrides(prev.item) !== hasCustomOverrides(next.item)
+  ) {
+    return false;
+  }
+
+  const prevEff: PdfOptions = { ...prev.options, ...(prev.item.customOptions || {}) };
+  const nextEff: PdfOptions = { ...next.options, ...(next.item.customOptions || {}) };
+  return (
+    prevEff.pageSize === nextEff.pageSize &&
+    prevEff.orientation === nextEff.orientation &&
+    prevEff.fit === nextEff.fit &&
+    prevEff.profile === nextEff.profile &&
+    prevEff.marginPreset === nextEff.marginPreset &&
+    prevEff.marginMm === nextEff.marginMm &&
+    areMarginsEqual(resolveEffectiveMargins(prevEff), resolveEffectiveMargins(nextEff))
+  );
+}
+
+export const ThumbnailSheet = memo(function ThumbnailSheet({
   item,
   pageIndex,
   options,
   isSelected,
+  disabled = false,
+  justMoved = false,
   onToggleSelect,
   onInspect,
   onEdit,
   onDuplicate,
-  onRotate, total, onMove, onRemove,
-}) => {
+  onRotate,
+  total,
+  onMove,
+  onMoveToTop,
+  onMoveToBottom,
+  onMoveToPosition,
+  onRemove,
+  onCardPointerDown,
+  shouldSuppressInspectClick,
+}: ThumbnailSheetProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const menuRef = useRef<HTMLDetailsElement | null>(null);
+  const summaryRef = useRef<HTMLElement | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [movePosValue, setMovePosValue] = useState("");
 
-  const itemOptions = React.useMemo((): PdfOptions => ({
-    ...options,
-    ...(item.customOptions || {}),
-  }), [options, item.customOptions]);
+  const itemOptions = React.useMemo(
+    (): PdfOptions => ({
+      ...options,
+      ...(item.customOptions || {}),
+    }),
+    [
+      options.pageSize,
+      options.orientation,
+      options.fit,
+      options.profile,
+      options.marginPreset,
+      options.marginMm,
+      options.customMargins[0],
+      options.customMargins[1],
+      options.customMargins[2],
+      options.customMargins[3],
+      item.customOptions?.pageSize,
+      item.customOptions?.orientation,
+      item.customOptions?.fit,
+      item.customOptions?.profile,
+      item.customOptions?.marginPreset,
+      item.customOptions?.marginMm,
+      item.customOptions?.customMargins?.[0],
+      item.customOptions?.customMargins?.[1],
+      item.customOptions?.customMargins?.[2],
+      item.customOptions?.customMargins?.[3],
+    ]
+  );
 
   // Calculate layout geometry using the exact shared engine
   const geometry = React.useMemo(() => {
     try {
-      return calculateGeometry({ imageWidth: item.width, imageHeight: item.height, rotation: item.rotation, crop: item.crop, options: itemOptions });
-    } catch { return null; }
-  }, [item.width, item.height, item.rotation, item.crop, itemOptions]);
+      return calculateGeometry({
+        imageWidth: item.width,
+        imageHeight: item.height,
+        rotation: item.rotation,
+        crop: item.crop,
+        options: itemOptions,
+      });
+    } catch {
+      return null;
+    }
+  }, [
+    item.width,
+    item.height,
+    item.rotation,
+    item.crop?.x,
+    item.crop?.y,
+    item.crop?.width,
+    item.crop?.height,
+    itemOptions,
+  ]);
   const layoutError = !geometry;
   const sheetAspect = geometry
     ? geometry.pageWidthPt / geometry.pageHeightPt
     : 210 / 297;
 
   const [isVisible, setIsVisible] = React.useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!containerRef.current || typeof IntersectionObserver === "undefined") {
@@ -69,6 +190,31 @@ export const ThumbnailSheet: React.FC<ThumbnailSheetProps> = ({
     observer.observe(containerRef.current);
     return () => observer.disconnect();
   }, []);
+
+  // Close menu on outside click or Escape
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        menuRef.current.open = false;
+        setMenuOpen(false);
+      }
+    }
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape" && menuRef.current?.open) {
+        e.stopPropagation();
+        menuRef.current.open = false;
+        setMenuOpen(false);
+        summaryRef.current?.focus();
+      }
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [menuOpen]);
 
   // Render miniature sheet onto canvas for 100% faithful preview
   useEffect(() => {
@@ -187,16 +333,35 @@ export const ThumbnailSheet: React.FC<ThumbnailSheetProps> = ({
     item.rotation,
     item.flipH,
     item.flipV,
-    item.crop,
-    item.customOptions,
-    options,
     geometry,
     isVisible,
   ]);
 
+  const closeMenu = () => {
+    if (menuRef.current) menuRef.current.open = false;
+    setMenuOpen(false);
+  };
+
+  const handleSurfacePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled || menuOpen) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const target = e.target as HTMLElement;
+    if (
+      target.closest(
+        ".thumbnail-select, .page-options, .thumbnail-action-row, .drag-grip"
+      )
+    ) {
+      return;
+    }
+    // On touch, allow normal vertical scrolling unless dragging from the grip handle
+    if (e.pointerType === "touch") return;
+    const cardEl = containerRef.current;
+    if (!cardEl) return;
+    onCardPointerDown(item.id, e, cardEl, false);
+  };
+
   const pageNumStr = String(pageIndex + 1).padStart(2, "0");
-  const hasCustomSettings =
-    item.customOptions && Object.keys(item.customOptions).length > 0;
+  const hasCustomSettings = hasCustomOverrides(item);
   const isImageEdited =
     !!item.crop || item.rotation !== 0 || !!item.flipH || !!item.flipV;
 
@@ -204,33 +369,158 @@ export const ThumbnailSheet: React.FC<ThumbnailSheetProps> = ({
     <div
       ref={containerRef}
       id={`page-card-${item.id}`}
+      data-card-id={item.id}
       role="listitem"
-      className={`page-card${isSelected ? " selected" : ""}`}
+      onPointerDown={handleSurfacePointerDown}
+      className={`page-card${isSelected ? " selected" : ""}${menuOpen ? " menu-open" : ""}${justMoved ? " just-moved" : ""}${!disabled ? " movable" : ""}`}
       aria-label={`Page ${pageIndex + 1}, ${item.name}`}
     >
       <label className="thumbnail-select">
-        <input type="checkbox" checked={isSelected} onChange={() => onToggleSelect(item.id)}
-          aria-label={`Select page ${pageIndex + 1}`} />
+        <input
+          type="checkbox"
+          checked={isSelected}
+          disabled={disabled}
+          onChange={() => onToggleSelect(item.id)}
+          aria-label={`Select page ${pageIndex + 1}`}
+        />
       </label>
 
-      <details className="page-options"
-        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }}
-        onKeyDown={event => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
-        <summary aria-label={`Actions for page ${pageIndex + 1}`} title="More page actions">⋮</summary>
-        <div className="page-options-list" onClick={event => {
-          const menu = event.currentTarget.closest("details");
-          if (menu) { menu.open = false; menu.querySelector("summary")?.focus(); }
-        }}>
-          <button onClick={() => onInspect(item.id)}>Inspect page</button>
-          <button disabled={pageIndex === 0} onClick={() => onMove(-1)}>Move earlier</button>
-          <button disabled={pageIndex + 1 === total} onClick={() => onMove(1)}>Move later</button>
-          <button type="button" className="page-action-delete" onClick={onRemove}><TrashIcon /> Delete page</button>
+      <button
+        type="button"
+        className="drag-grip"
+        disabled={disabled}
+        aria-label={`Drag to move page ${pageIndex + 1}`}
+        title="Drag to reorder"
+        onPointerDown={(e) => {
+          if (disabled) return;
+          if (e.pointerType === "mouse" && e.button !== 0) return;
+          e.stopPropagation();
+          const cardEl = containerRef.current;
+          if (cardEl) onCardPointerDown(item.id, e, cardEl, true);
+        }}
+      >
+        <GripIcon className="drag-grip-icon" />
+      </button>
+
+      <details
+        ref={menuRef}
+        className="page-options"
+        onToggle={(e) => setMenuOpen(e.currentTarget.open)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            event.currentTarget.open = false;
+            setMenuOpen(false);
+          }
+        }}
+      >
+        <summary
+          ref={summaryRef}
+          aria-label={`Actions for page ${pageIndex + 1}`}
+          title="More page actions"
+        >
+          ⋮
+        </summary>
+        <div className="page-options-list">
+          <button
+            type="button"
+            onClick={() => {
+              closeMenu();
+              onInspect(item.id);
+            }}
+          >
+            Inspect page
+          </button>
+          <button
+            type="button"
+            disabled={disabled || pageIndex === 0}
+            onClick={() => {
+              closeMenu();
+              onMoveToTop(item.id);
+            }}
+          >
+            Move to top
+          </button>
+          <button
+            type="button"
+            disabled={disabled || pageIndex === 0}
+            onClick={() => {
+              closeMenu();
+              onMove(item.id, -1);
+            }}
+          >
+            Move earlier
+          </button>
+          <button
+            type="button"
+            disabled={disabled || pageIndex + 1 === total}
+            onClick={() => {
+              closeMenu();
+              onMove(item.id, 1);
+            }}
+          >
+            Move later
+          </button>
+          <button
+            type="button"
+            disabled={disabled || pageIndex + 1 === total}
+            onClick={() => {
+              closeMenu();
+              onMoveToBottom(item.id);
+            }}
+          >
+            Move to bottom
+          </button>
+          <form
+            className="menu-move-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const pos = Number.parseInt(movePosValue, 10);
+              if (!Number.isFinite(pos) || pos < 1) return;
+              setMovePosValue("");
+              closeMenu();
+              onMoveToPosition(item.id, Math.min(total, pos));
+            }}
+          >
+            <label>
+              <span>Position</span>
+              <input
+                type="number"
+                min={1}
+                max={total}
+                placeholder={`1–${total}`}
+                disabled={disabled}
+                value={movePosValue}
+                onChange={(e) => setMovePosValue(e.target.value)}
+              />
+            </label>
+            <button type="submit" disabled={disabled || !movePosValue}>
+              Go
+            </button>
+          </form>
+          <button
+            type="button"
+            className="page-action-delete"
+            disabled={disabled}
+            onClick={() => {
+              closeMenu();
+              onRemove(item.id);
+            }}
+          >
+            <TrashIcon /> Delete page
+          </button>
         </div>
       </details>
 
       {/* Miniature Paper Sheet container */}
-      <button type="button" className="sheet-backdrop thumbnail-preview" onClick={() => onInspect(item.id)}
-        aria-label={`Inspect page ${pageIndex + 1}, ${item.name}`}>
+      <button
+        type="button"
+        className="sheet-backdrop thumbnail-preview"
+        onClick={() => {
+          if (shouldSuppressInspectClick()) return;
+          onInspect(item.id);
+        }}
+        aria-label={`Inspect page ${pageIndex + 1}, ${item.name}`}
+      >
         <span
           className="sheet-paper"
           style={{
@@ -268,16 +558,35 @@ export const ThumbnailSheet: React.FC<ThumbnailSheetProps> = ({
         )}
       </div>
       <div className="thumbnail-action-row">
-        <button type="button" onClick={() => onEdit(item.id)} aria-label={`Edit page ${pageIndex + 1}`}>
-          <EditIcon /><span>Edit</span>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onEdit(item.id)}
+          aria-label={`Edit page ${pageIndex + 1}`}
+        >
+          <EditIcon />
+          <span>Edit</span>
         </button>
-        <button type="button" onClick={() => onDuplicate(item.id)} aria-label={`Copy page ${pageIndex + 1}`} title="Duplicate this page">
-          <CopyIcon /><span>Copy</span>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onDuplicate(item.id)}
+          aria-label={`Copy page ${pageIndex + 1}`}
+          title="Duplicate this page"
+        >
+          <CopyIcon />
+          <span>Copy</span>
         </button>
-        <button type="button" onClick={() => onRotate(item.id)} aria-label={`Rotate page ${pageIndex + 1} clockwise 90 degrees`}>
-          <RotateIcon /><span>Rotate</span>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => onRotate(item.id)}
+          aria-label={`Rotate page ${pageIndex + 1} clockwise 90 degrees`}
+        >
+          <RotateIcon />
+          <span>Rotate</span>
         </button>
       </div>
     </div>
   );
-};
+}, arePropsEqual);

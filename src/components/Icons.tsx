@@ -479,4 +479,61 @@ export function ResetIcon({ className = "icon" }: { className?: string }) {
   );
 }
 
+export function GripIcon({ className = "icon" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+    >
+      <circle cx="9" cy="6.5" r="1.6" />
+      <circle cx="15" cy="6.5" r="1.6" />
+      <circle cx="9" cy="12" r="1.6" />
+      <circle cx="15" cy="12" r="1.6" />
+      <circle cx="9" cy="17.5" r="1.6" />
+      <circle cx="15" cy="17.5" r="1.6" />
+    </svg>
+  );
+}
+
+export function ArrowUpToLineIcon({ className = "icon" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M5 4h14" />
+      <path d="m12 8-5 5M12 8l5 5" />
+      <path d="M12 8v12" />
+    </svg>
+  );
+}
+
+export function SwapIcon({ className = "icon" }: { className?: string }) {
+  return (
+    <svg
+      className={className}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m7 4-4 4 4 4" />
+      <path d="M3 8h13" />
+      <path d="m17 20 4-4-4-4" />
+      <path d="M21 16H8" />
+    </svg>
+  );
+}
+
 
