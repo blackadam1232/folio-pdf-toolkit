@@ -5,6 +5,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ImagesToPdfWorkspace } from "../components/ImagesToPdfWorkspace";
+import { PreviewCanvas } from "../components/PreviewCanvas";
 import { router } from "../lib/router";
 import { documentSessionStore, DEFAULT_PDF_OPTIONS } from "../lib/documentSessionStore";
 import { calculateGeometry } from "../lib/layout";
@@ -164,5 +165,38 @@ describe("Mobile Workflow, Navigation State, and Layout Fidelity", () => {
     );
     expect(twoSelectedHtml).toContain('title="Swap the two selected pages"');
     expect(twoSelectedHtml).toContain("Swap");
+  });
+
+  it("includes crop in PreviewCanvas dimensions and mirrors flip/crop in Single page thumbnail strip", () => {
+    const croppedItem: ImageItem = {
+      ...createMockImage("crop1", "cropped.jpg", 960, 960),
+      rotation: 90,
+      flipH: true,
+      crop: { x: 0, y: 0, width: 0.5, height: 1 },
+    };
+    const previewHtml = renderToStaticMarkup(
+      createElement(PreviewCanvas, {
+        item: croppedItem,
+        options: { ...DEFAULT_PDF_OPTIONS, pageSize: "Original", marginPreset: "None", marginMm: 0 },
+        pageIndex: 0,
+        totalPages: 1,
+        onPageChange: () => {},
+      })
+    );
+    // 960px * 0.5 = 480px at 96 dpi => 360pt => 127mm width, 960px => 254mm height
+    expect(previewHtml).toContain("127 × 254 mm (Original)");
+
+    const flippedItem: ImageItem = {
+      ...createMockImage("flip1", "flipped.jpg", 800, 600),
+      rotation: 180,
+      flipH: true,
+    };
+    documentSessionStore.setItems(TOOL, [croppedItem, flippedItem]);
+    documentSessionStore.setViewMode(TOOL, "single");
+    const singleHtml = renderToStaticMarkup(
+      createElement(ImagesToPdfWorkspace, { onBackToHome: () => {} })
+    );
+    expect(singleHtml).toContain("<canvas class=\"thumb-strip-img\"");
+    expect(singleHtml).toContain("transform:scale(-1, 1) rotate(180deg)");
   });
 });

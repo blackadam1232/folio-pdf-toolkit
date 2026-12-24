@@ -109,6 +109,89 @@ function prefersReducedMotion(): boolean {
   );
 }
 
+function StripThumb({ item }: { item: ImageItem }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const crop = item.crop;
+
+  useEffect(() => {
+    if (!crop) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let active = true;
+    const img = new Image();
+    img.onload = () => {
+      if (!active) return;
+      const rotation = ((item.rotation % 360) + 360) % 360;
+      const isQuarterTurn = rotation === 90 || rotation === 270;
+      const baseW = isQuarterTurn ? img.naturalHeight : img.naturalWidth;
+      const baseH = isQuarterTurn ? img.naturalWidth : img.naturalHeight;
+      if (baseW <= 0 || baseH <= 0) return;
+
+      const scaleTemp = Math.min(1, 400 / Math.max(baseW, baseH));
+      const tw = Math.max(1, Math.round(baseW * scaleTemp));
+      const th = Math.max(1, Math.round(baseH * scaleTemp));
+      const tempCanvas = document.createElement("canvas");
+      tempCanvas.width = tw;
+      tempCanvas.height = th;
+      const tempCtx = tempCanvas.getContext("2d");
+      if (!tempCtx) return;
+
+      tempCtx.translate(tw / 2, th / 2);
+      if (item.flipH) tempCtx.scale(-1, 1);
+      if (item.flipV) tempCtx.scale(1, -1);
+      if (rotation !== 0) tempCtx.rotate((rotation * Math.PI) / 180);
+      const drawW = isQuarterTurn ? th : tw;
+      const drawH = isQuarterTurn ? tw : th;
+      tempCtx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+
+      const size = 88;
+      canvas.width = size;
+      canvas.height = size;
+      const sx = crop.x * tw;
+      const sy = crop.y * th;
+      const sw = Math.max(1, crop.width * tw);
+      const sh = Math.max(1, crop.height * th);
+      const coverScale = Math.max(size / sw, size / sh);
+      const dw = sw * coverScale;
+      const dh = sh * coverScale;
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, size, size);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "medium";
+      ctx.drawImage(tempCanvas, sx, sy, sw, sh, (size - dw) / 2, (size - dh) / 2, dw, dh);
+    };
+    img.src = item.objectUrl;
+    return () => {
+      active = false;
+    };
+  }, [item.objectUrl, item.rotation, item.flipH, item.flipV, crop?.x, crop?.y, crop?.width, crop?.height]);
+
+  if (crop) {
+    return <canvas ref={canvasRef} className="thumb-strip-img" aria-hidden="true" />;
+  }
+
+  const transforms: string[] = [];
+  if (item.flipH || item.flipV) {
+    transforms.push(`scale(${item.flipH ? -1 : 1}, ${item.flipV ? -1 : 1})`);
+  }
+  if (item.rotation) {
+    transforms.push(`rotate(${item.rotation}deg)`);
+  }
+
+  return (
+    <img
+      src={item.objectUrl}
+      alt=""
+      className="thumb-strip-img"
+      style={transforms.length ? { transform: transforms.join(" ") } : undefined}
+    />
+  );
+}
+
 interface ImagesToPdfWorkspaceProps {
   onBackToHome: () => void;
 }
@@ -1496,12 +1579,7 @@ export function ImagesToPdfWorkspace({ onBackToHome }: ImagesToPdfWorkspaceProps
                       title={`Page ${idx + 1}: ${item.name}`}
                     >
                       <span className="thumb-strip-num">{idx + 1}</span>
-                      <img
-                        src={item.objectUrl}
-                        alt=""
-                        className="thumb-strip-img"
-                        style={{ transform: `rotate(${item.rotation}deg)` }}
-                      />
+                      <StripThumb item={item} />
                     </button>
                   ))}
                 </div>

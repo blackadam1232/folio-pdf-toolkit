@@ -183,6 +183,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       imageWidth: item.width,
       imageHeight: item.height,
       rotation: item.rotation,
+      crop: item.crop,
       options: itemOptions,
     });
     dimensionsText = `${ptToMm(geo.pageWidthPt).toFixed(0)} × ${ptToMm(geo.pageHeightPt).toFixed(0)} mm (${itemOptions.pageSize})`;
